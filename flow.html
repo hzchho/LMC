@@ -1,0 +1,60 @@
+﻿<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="description" content="LMCache 请求流程与 PD 数据流"><title>LMC · 数据流与 PD</title><link rel="stylesheet" href="assets/styles.css"></head>
+<body>
+  <header class="site-header"><nav class="shell nav" aria-label="主导航"><a class="brand" href="index.html"><span class="brand-mark">LM</span><span>LMC <small>LMCache Codebook</small></span></a><button class="menu-toggle" aria-label="打开导航" aria-expanded="false">菜单</button><div class="nav-links"><a href="index.html">总览</a><a href="repository.html">仓库结构</a><a class="active" href="flow.html">数据流与 PD</a><a href="deployment.html">生产部署</a></div></nav></header>
+  <main>
+    <section class="hero shell"><div class="eyebrow">Runtime path</div><h1>一条请求，如何经过<br><span class="gradient">lookup · load · prefill · store。</span></h1><p class="lead">LMCache 的请求路径围绕“完整 chunk 的最长连续前缀”展开。它与 vLLM GPU prefix cache 去重，然后按需回填外部 KV；未命中的 suffix 仍由模型正常 prefill。</p></section>
+
+
+    <section class="section shell">
+      <div class="section-heading"><div><div class="eyebrow">Request map</div><h2>先看结构图，再读下面的 8 个步骤</h2></div><p>上排是控制/查询路径，下排是 KV 数据路径。编号对应下一节的步骤：查询向右进入缓存数据面，命中与 KV 交付再回到 vLLM。</p></div>
+      <div class="route-map" aria-label="LMCache 请求结构图">
+        <div class="route-column"><div class="route-node engine">vLLM Scheduler<small>① 发起 lookup · 分配 block</small></div><div class="route-node engine">vLLM Worker<small>⑤ 写入 paged KV · ⑥ suffix prefill</small></div></div>
+        <div class="route-link"><span>①</span></div>
+        <div class="route-column"><div class="route-node engine">MP Connector<small>token IDs · cache salt · L0 去重</small></div><div class="route-node engine">Engine adapters<small>SchedulerAdapter · WorkerAdapter</small></div></div>
+        <div class="route-link"><span>②</span></div>
+        <div class="route-column"><div class="route-node server">LMCache MP Server<small>LookupModule · TokenHasher</small></div><div class="route-node server">Transfer modules<small>retrieve/store · staging · CUDA IPC</small></div></div>
+        <div class="route-link"><span>③</span></div>
+        <div class="route-column"><div class="route-node store">StorageManager + L1<small>④ 连续前缀 · lock · prefetch</small></div><div class="route-node l2">L2 adapters<small>⑧ 异步下沉 / 远端回填</small></div></div>
+      </div>
+      <div class="route-return">②–④：L1 miss 才向 L2 查询并回填；④–⑤：命中 KV 沿反向路径回到 Worker；⑦–⑧：新 prefill 的完整 chunk 先写 L1，再按策略异步下沉。</div>
+      <div class="mini-diagram" style="margin-top:14px"><div class="row"><span class="box highlight">① token/chunk lookup</span><span class="chev">→</span><span class="box highlight">② hash → ObjectKey</span><span class="chev">→</span><span class="box">③ L1 / L2 查询</span><span class="chev">→</span><span class="box highlight">④ H_lmc 返回</span><span class="chev">→</span><span class="box">⑤ retrieve KV</span><span class="chev">→</span><span class="box">⑥ prefill suffix</span><span class="chev">→</span><span class="box highlight">⑦ store L1</span><span class="chev">→</span><span class="box warn">⑧ optional L2</span></div></div>
+    </section>
+
+    <section class="section shell"><div class="section-heading"><div><div class="eyebrow">Normal request</div><h2>vLLM MP Connector 的 8 步主链路</h2></div><p>异步 lookup 的作用是让存储 I/O 与其他可运行请求重叠；并不意味着任何远端命中都一定快于重新 prefill。</p></div>
+      <div class="flow">
+        <div class="flow-step"><div><strong>请求进入 Scheduler</strong><p>Connector 读取最终的 token IDs、请求 ID 和 <code>cache_salt</code>。匹配依据是 token 序列，不是文本相似度或语义相似度。</p></div></div>
+        <div class="flow-step"><div><strong>异步 lookup</strong><p>MP server 的 TokenHasher 将 token 按 chunk 形成滚动前缀 hash；LookupModule 将 hash 转成对象 key 并发起 L1/L2 查询。</p></div></div>
+        <div class="flow-step"><div><strong>得到最长连续前缀</strong><p>默认 PREFIX 策略从开头保留连续命中；一旦中间缺一个 chunk，普通 prefix reuse 在该处停止。命中长度向下对齐到 chunk 边界。</p></div></div>
+        <div class="flow-step"><div><strong>与 L0 GPU prefix cache 去重</strong><p>vLLM 本地已经拥有的 token 不应重新从 LMCache 回填，因此实际需要加载的是 <code>max(0, H_lmc − H_l0)</code>，而非两个命中相加。</p></div></div>
+        <div class="flow-step"><div><strong>分配 block 并 retrieve</strong><p>Scheduler 分配 paged KV block；Worker 通过 CUDA IPC/传输上下文将 L1 或 L2 回填后的 KV 写入 vLLM KV buffer。</p></div></div>
+        <div class="flow-step"><div><strong>正常 prefill suffix</strong><p>没有命中的后缀仍运行模型 prefill。LMCache 不是替代 attention 计算，而是避免重复计算已经存在且兼容的前缀。</p></div></div>
+        <div class="flow-step"><div><strong>异步 store</strong><p>新计算且已完整对齐的 chunk 写入 L1；StoreController 根据策略异步复制到一个或多个 L2 adapter。</p></div></div>
+        <div class="flow-step"><div><strong>解锁、保留、逐出</strong><p>读取结束释放读锁；L1/L2 按水位和逐出策略保留或清理对象。下一次请求可能在 L0、L1 或 L2 任一层命中。</p></div></div>
+      </div>
+    </section>
+
+    <section class="section shell"><div class="section-heading"><div><div class="eyebrow">Strictness</div><h2>“前缀一致”到底有多严格</h2></div><p>LMCache 复用的是可直接进入模型 attention 的状态，而不是“看起来相同”的文本。</p></div>
+      <div class="grid grid-3"><article class="card"><span class="tag">TOKEN ID</span><h3>逐 token 一致</h3><p>空格、换行、chat template、system prompt、工具 schema、特殊 token 或多模态占位符只要改变 token ID，就从第一个差异处分叉。</p></article><article class="card"><span class="tag violet">CONTINUITY</span><h3>必须从开头连续</h3><p>中间变了一个 token，之后即使文本再次相同，也不能拼接复用，因为后续 KV 已受不同历史上下文影响。</p></article><article class="card"><span class="tag amber">LAYOUT</span><h3>还要 KV 语义兼容</h3><p>模型、KV dtype/layout、attention group、chunk/block 对齐、并行拓扑与 cache salt 必须兼容。connector 可启动不等于跨环境可复用。</p></article></div>
+      <div class="mini-diagram" style="margin-top:16px"><div class="row"><span class="box highlight">A · B · C · D</span><span class="chev">→</span><span class="box highlight">完整 chunk 1</span><span class="chev">→</span><span class="box warn">E · F · G · H</span><span class="chev">→</span><span class="box warn">chunk 2</span></div><p style="color:var(--muted);font-size:.86rem;margin:12px 0 0">若新请求在 <code>E</code> 前发生差异，chunk 1 可复用；chunk 2 即使后半段 token 相同，也不能作为连续前缀命中。若 chunk 大小为 256，外部命中以 256 的整数倍返回。</p></div>
+
+      <div class="grid grid-2" style="margin-top:16px"><article class="card"><span class="tag">普通 Prefix Reuse</span><h3>默认运行路径</h3><p>只复用 token ID 一致、从起点连续、且完整 chunk 对齐的 KV；中间出现差异即停止。它是本页 ①–⑧ 主链路讨论的对象。</p></article><article class="card"><span class="tag amber">CacheBlend</span><h3>非前缀复用的高级扩展</h3><p>允许把已缓存 KV 用于非前缀位置，但需要选择性重算以恢复质量。它不能被简化为“任意相同片段零成本拼接”，也不应与普通 prefix 命中率混合汇报。</p></article></div>
+
+    </section>
+
+    <section class="section shell"><div class="section-heading"><div><div class="eyebrow">PD disaggregation</div><h2>LMCache 如何优化 Prefill–Decode 分离</h2></div><p>PD 不会消灭 KV 移动；LMCache 使交付更分段、更异步、可缓存，并让未来相同前缀不必再次全量交付。</p></div>
+      <div class="grid grid-2"><article class="card"><span class="tag amber">传统直连 PD</span><h3>一次性、请求绑定的交接</h3><div class="mini-diagram"><div class="row"><span class="box">Prefill GPU</span><span class="chev">→</span><span class="box warn">整段 KV 传输</span><span class="chev">→</span><span class="box">Decode GPU</span></div></div><p style="margin-top:14px">Prefill 完成后把该请求 KV 直接交给指定 Decode worker。它实现算力分工，但同一前缀在后续请求中仍可能被重复计算和重复传输。</p></article><article class="card"><span class="tag">LMCache 辅助 PD</span><h3>chunk 流式交付 + 分层复用</h3><div class="mini-diagram"><div class="row"><span class="box">Prefill chunk</span><span class="chev">→</span><span class="box highlight">LMCache 数据面</span><span class="chev">→</span><span class="box">Decode chunk</span></div></div><p style="margin-top:14px">已完成 chunk 可与后续 prefill 重叠传输；KV 可在 L1/L2 留存。Decode 侧优先复用已存在前缀，只传增量或未命中部分。</p></article></div>
+      <div class="table-wrap" style="margin-top:16px"><table><thead><tr><th>优化点</th><th>传统 PD</th><th>LMCache 的改进</th><th>仍然存在的边界</th></tr></thead><tbody><tr><td><strong>传输粒度</strong></td><td>可能有大量 page 级控制操作。</td><td>将分散 KV 聚合为 chunk，减少重复的固定通信开销。</td><td>总数据量并未凭空减少，带宽仍是下限。</td></tr><tr><td><strong>流水化</strong></td><td>常等待大段 prefill 完成后交接。</td><td>完成的 chunk 可先行交付，与后续 prefill 计算重叠。</td><td>第一个 decode token 仍需所需 prompt KV 就绪。</td></tr><tr><td><strong>跨请求复用</strong></td><td>通常是一次性 request-to-request transfer。</td><td>同一兼容前缀可由 L1/L2 直接被 decode 侧读取。</td><td>仅对连续、完整、兼容的 token 前缀有效。</td></tr><tr><td><strong>调度耦合</strong></td><td>Prefill 与指定 Decode worker 强绑定。</td><td>将 KV 交付抽象为独立数据面，便于 worker 迁移和缓存服务独立治理。</td><td>模型、KV layout、网络路径仍必须匹配。</td></tr></tbody></table></div>
+    </section>
+
+    <section class="section shell"><div class="section-heading"><div><div class="eyebrow">Cost model</div><h2>为什么 chunk 化能改善 PD 交付</h2></div></div>
+      <div class="grid grid-2"><article class="card"><span class="tag rose">逐页传输</span><pre>T_page-wise = N · t_fixed + N · S_p / B_link</pre><p><code>N</code> 个 page 各自承担一次固定通信/调度开销 <code>t_fixed</code>。<code>S_p</code> 是单个 page 的 KV 数据量，<code>B_link</code> 是链路有效带宽。</p></article><article class="card"><span class="tag">chunk 传输</span><pre>T_chunk = T_gather + t_fixed + N · S_p / B_link + T_scatter</pre><p>数据总量相同，但固定开销仅付一次；代价是源端 gather 和目标端 scatter。page 很多且很小时收益最明显。</p></article></div>
+      <div class="callout cyan" style="margin-top:16px"><strong>不要过度解读：</strong>当前通用 connector 并没有一个明确承诺的在线全局优化器，自动精确比较 <code>T_load</code> 与 <code>T_prefill</code> 并在每次请求中选择最优路径。远端 L2 是否值得加载，必须结合命中长度、模型 prefill 速度、并发、队列和 P99 网络延迟实测。</div>
+    </section>
+  </main>
+  <footer class="footer"><div class="shell"><span>LMC · 数据流与 PD</span><span><a href="https://docs.lmcache.ai/" target="_blank" rel="noreferrer">LMCache 官方文档 ↗</a></span></div></footer><script src="assets/app.js"></script>
+</body></html>
+
+
+
+

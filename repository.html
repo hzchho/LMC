@@ -1,0 +1,53 @@
+﻿<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="description" content="LMCache 代码仓库结构说明"><title>LMC · 仓库结构</title><link rel="stylesheet" href="assets/styles.css"></head>
+<body>
+  <header class="site-header"><nav class="shell nav" aria-label="主导航"><a class="brand" href="index.html"><span class="brand-mark">LM</span><span>LMC <small>LMCache Codebook</small></span></a><button class="menu-toggle" aria-label="打开导航" aria-expanded="false">菜单</button><div class="nav-links"><a href="index.html">总览</a><a class="active" href="repository.html">仓库结构</a><a href="flow.html">数据流与 PD</a><a href="deployment.html">生产部署</a></div></nav></header>
+  <main>
+    <section class="hero shell"><div class="eyebrow">Code map</div><h1>一套仓库，<span class="gradient">三个实现层次。</span></h1><p class="lead">阅读 LMCache 代码时，最容易迷失的原因是：MP 主路径、历史兼容路径、原生加速与部署控制面同时存在。先按职责分层，再进入具体文件。</p><div class="pill-row"><span class="pill">Python 主逻辑</span><span class="pill">CUDA/C++ 热路径</span><span class="pill">Rust block I/O</span><span class="pill">Go Operator</span></div></section>
+
+    <section class="section shell"><div class="section-heading"><div><div class="eyebrow">Repository topography</div><h2>顶层目录树</h2></div><p>主代码以 Python 为主；性能热点与 Kubernetes 控制器分别采用 C++/CUDA、Rust 与 Go。</p></div>
+      <div class="tree"><ul><li><span class="folder">LMCache/</span><ul><li><span class="folder">lmcache/</span><span class="note">Python 包：引擎适配、MP server、存储、观测、SDK</span><ul><li><span class="folder">v1/</span><span class="note">当前核心架构及兼容组件</span></li><li><span class="folder">integration/</span><span class="note">vLLM、SGLang、TensorRT-LLM 适配</span></li><li><span class="folder">cli/</span><span class="note">lmcache 命令行入口</span></li><li><span class="folder">sdk/</span><span class="note">直接存取 KV tensor 的 SDK</span></li></ul></li><li><span class="folder">operator/</span><span class="note">Go：LMCacheEngine CRD 与 K8s controller</span></li><li><span class="folder">csrc/</span><span class="note">C++/CUDA 原生操作</span></li><li><span class="folder">rust/raw_block/</span><span class="note">PyO3 原始块设备 I/O</span></li><li><span class="folder">benchmarks/</span><span class="note">压测与性能实验</span></li><li><span class="folder">examples/ · docs/ · tests/ · docker/</span><span class="note">示例、文档、回归和镜像</span></li></ul></li></ul></div>
+    </section>
+
+    <section class="section shell"><div class="section-heading"><div><div class="eyebrow">The MP main path</div><h2>理解当前代码，先锁定这五组目录</h2></div><p>若目标是生产调研或二次开发，优先从 MP 路径读起；不要先从旧 CacheEngine 推导全局设计。</p></div>
+      <div class="table-wrap"><table><thead><tr><th>目录/文件</th><th>承担的职责</th><th>关键对象或概念</th><th>为什么重要</th></tr></thead><tbody>
+        <tr><td><strong>integration/vllm/</strong></td><td>将 vLLM Scheduler/Worker 协议接到 LMCache。</td><td><code>LMCacheMPConnector</code>、SchedulerAdapter、WorkerAdapter、KV cache group。</td><td>决定 token、block、并行策略和 vLLM 生命周期如何进入 LMCache。</td></tr>
+        <tr><td><strong>v1/multiprocess/</strong></td><td>独立缓存 server 的协议、消息队列、模块化运行时与传输上下文。</td><td><code>MPCacheServer</code>、ZMQ、TokenHasher、EngineModule。</td><td>将缓存进程从推理 worker 中解耦，避免 fate-sharing。</td></tr>
+        <tr><td><strong>v1/distributed/</strong></td><td>分层对象存储、L1 内存、L2 adapter、后台 controller、配额和逐出。</td><td><code>StorageManager</code>、L1Manager、ObjectKey、PrefetchHandle。</td><td>真正决定 KV 如何保存、读取、锁定、回填与清理。</td></tr>
+        <tr><td><strong>v1/mp_observability/</strong></td><td>事件总线、Prometheus 指标、OpenTelemetry、trace。</td><td>Event、subscriber、metric、trace recorder。</td><td>将 cache hit、吞吐、逐出、超时和失败暴露给生产平台。</td></tr>
+        <tr><td><strong>operator/</strong></td><td>将 MP server 作为 K8s 节点级服务部署和治理。</td><td><code>LMCacheEngine</code> CRD、DaemonSet、ConfigMap、Service。</td><td>解决 hostIPC、节点本地路由、配置注入和 ServiceMonitor。</td></tr>
+      </tbody></table></div>
+    </section>
+
+    <section class="section shell"><div class="section-heading"><div><div class="eyebrow">Inside MP server</div><h2><code>MPCacheServer</code> 是一个模块组合器</h2></div><p>MP server 并非把全部逻辑塞入一个进程循环，而是以共享上下文挂载多个有明确职责的 engine module。</p></div>
+      <div class="grid grid-2">
+        <article class="card"><span class="tag">LOOKUP</span><h3>LookupModule</h3><p>将 token ID 前缀变为 chunk key；查询 L1/L2；取得最长连续前缀；为即将读取的对象保留读锁；处理 session 生命周期。</p></article>
+        <article class="card"><span class="tag violet">TRANSFER</span><h3>两类传输模块</h3><p><code>EngineDrivenTransfer</code> 让引擎参与 transfer；<code>LMCacheDrivenTransfer</code> 处理 staging、gather/scatter、异步 D2H/H2D 和 CUDA stream 交付。</p></article>
+        <article class="card"><span class="tag amber">MANAGEMENT</span><h3>ManagementModule</h3><p>心跳、worker 超时回收、清理、状态、调试、chunk size 查询和 block allocation 记录。它是缓存服务不会“无人回收”的关键。</p></article>
+        <article class="card"><span class="tag green">P2P / BLEND</span><h3>可选扩展模块</h3><p>P2P controller、CacheBlend 和不同 transfer strategy 以模块方式接入，避免让基础 lookup/store 路径依赖高级功能。</p></article>
+      </div>
+    </section>
+
+    <section class="section shell"><div class="section-heading"><div><div class="eyebrow">Storage anatomy</div><h2>StorageManager：把“命中”变成可安全交付的数据</h2></div></div>
+      <div class="grid grid-3">
+        <article class="card"><span class="tag">L1</span><h3>L1Manager</h3><p>分配节点内对象内存，维护 write lock、read lock 与临时对象。对象只有写完、解除写锁后才能被读；这避免读到半写入 KV。</p></article>
+        <article class="card"><span class="tag violet">CONTROLLERS</span><h3>异步后台控制器</h3><p>Store controller 监听 L1 写完成并下沉；Prefetch controller 从 L2 查找和回填；Eviction controller 按水位清理 L1/L2。</p></article>
+        <article class="card"><span class="tag amber">ADAPTERS + SERDE</span><h3>可插拔后端</h3><p>L2 统一为异步 adapter 接口。Serde wrapper 可在写入/读取路径上插入 FP8、TurboQuant 或自定义编码，而不用改 controller。</p></article>
+      </div>
+      <div class="callout"><strong>对象身份不是只有 token hash。</strong>存储路径会按模型名、KV rank/并行拓扑、cache salt、layout 等上下文隔离或分组。token 一样但 KV 语义、模型版本或并行布局不兼容，不能默认安全复用。</div>
+    </section>
+
+    <section class="section shell"><div class="section-heading"><div><div class="eyebrow">Compatibility vs. current path</div><h2>旧路径为什么仍在仓库中</h2></div><p>共存不代表等价。阅读时应该把它们视为不同演进阶段和不同使用场景。</p></div>
+      <div class="grid grid-2"><article class="card"><span class="tag">MP · 推荐</span><h3>独立 server + distributed storage</h3><p>以 <code>multiprocess/</code> 和 <code>distributed/</code> 为中心。缓存服务可独立重启、观测、扩缩和接入 Operator；适合当前生产调研。</p></article><article class="card"><span class="tag amber">兼容/历史路径</span><h3>CacheEngine、旧 storage backend、旧 connector</h3><p>仓库仍保留单进程或较早接口的实现，以兼容旧版本和功能。它们适合理解演进或支持存量部署，但不应替代 MP 主路径的生产评估。</p></article></div>
+    </section>
+
+
+    <section class="section shell"><div class="section-heading"><div><div class="eyebrow">Code evidence</div><h2>关键结论的源码证据入口</h2></div><p>阅读时可从网页结论跳回当前主线文件；部署时仍应改用目标 release 的 tag/commit 固定证据。</p></div><div class="source-list"><a class="source" target="_blank" rel="noreferrer" href="https://github.com/LMCache/LMCache/blob/dev/lmcache/integration/vllm/lmcache_mp_connector.py"><strong>LMCacheMPConnector ↗</strong><span>vLLM 请求状态、KV group 与并行限制</span></a><a class="source" target="_blank" rel="noreferrer" href="https://github.com/LMCache/LMCache/blob/dev/lmcache/v1/multiprocess/server.py"><strong>MPCacheServer ↗</strong><span>MP server 的模块组合与入口</span></a><a class="source" target="_blank" rel="noreferrer" href="https://github.com/LMCache/LMCache/blob/dev/lmcache/v1/distributed/storage_manager.py"><strong>StorageManager ↗</strong><span>L1、L2 adapter、serde 与 controller 协调</span></a><a class="source" target="_blank" rel="noreferrer" href="https://github.com/LMCache/LMCache/blob/dev/lmcache/v1/distributed/storage_controllers/prefetch_controller.py"><strong>PrefetchController ↗</strong><span>连续前缀、回填、锁与 trim policy</span></a><a class="source" target="_blank" rel="noreferrer" href="https://github.com/LMCache/LMCache/blob/dev/operator/DESIGN.md"><strong>Operator DESIGN ↗</strong><span>CRD、hostIPC、Service 与资源计算</span></a><a class="source" target="_blank" rel="noreferrer" href="https://github.com/LMCache/LMCache/releases/tag/v0.5.1"><strong>v0.5.1 Release Notes ↗</strong><span>当前稳定 release 的功能和修复</span></a></div></section>
+
+    <section class="section shell"><div class="section-heading"><div><div class="eyebrow">Suggested reading route</div><h2>推荐源码阅读顺序</h2></div></div><div class="flow"><div class="flow-step"><div><strong>Connector</strong><p>从 <code>integration/vllm/lmcache_mp_connector.py</code> 看请求状态和 vLLM hook。</p></div></div><div class="flow-step"><div><strong>Adapter</strong><p>读 <code>vllm_multi_process_adapter.py</code>，理解 ZMQ、worker 注册和 lookup/retrieve/store 请求。</p></div></div><div class="flow-step"><div><strong>Server</strong><p>读 <code>multiprocess/server.py</code> 和 <code>modules/lookup.py</code>，建立 MP server 心智模型。</p></div></div><div class="flow-step"><div><strong>Storage</strong><p>读 <code>distributed/storage_manager.py</code>、prefetch/store/eviction controller，理解 L1/L2 生命周期。</p></div></div><div class="flow-step"><div><strong>Ops</strong><p>最后看 <code>mp_observability/</code> 与 <code>operator/DESIGN.md</code>，补齐生产运维路径。</p></div></div></div></section>
+  </main>
+  <footer class="footer"><div class="shell"><span>LMC · 仓库结构</span><span><a href="https://github.com/LMCache/LMCache" target="_blank" rel="noreferrer">官方 GitHub 仓库 ↗</a></span></div></footer><script src="assets/app.js"></script>
+</body></html>
+
+
+

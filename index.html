@@ -1,0 +1,78 @@
+﻿<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="LMCache 代码仓库、请求逻辑和生产部署导览">
+  <title>LMC · LMCache 代码仓库导览</title>
+  <link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+  <header class="site-header">
+    <nav class="shell nav" aria-label="主导航">
+      <a class="brand" href="index.html"><span class="brand-mark">LM</span><span>LMC <small>LMCache Codebook</small></span></a>
+      <button class="menu-toggle" aria-label="打开导航" aria-expanded="false">菜单</button>
+      <div class="nav-links">
+        <a class="active" href="index.html">总览</a><a href="repository.html">仓库结构</a><a href="flow.html">数据流与 PD</a><a href="deployment.html">生产部署</a>
+      </div>
+    </nav>
+  </header>
+
+  <main>
+    <section class="hero shell">
+      <div class="eyebrow">Repository field guide · MP-first</div>
+      <h1>把 KV Cache 从<br><span class="gradient">推理进程里的临时状态</span><br>变成独立的数据层。</h1>
+      <p class="lead">LMC 是一份面向汇报与工程落地的 LMCache 代码导览。它聚焦当前的 Multi-Process（MP）主路径：推理引擎如何查询、加载和写回 KV，LMCache 如何管理 L1/L2，以及生产环境应如何部署和验收。</p>
+      <div class="button-row"><a class="btn" href="repository.html">查看代码模块</a><a class="btn secondary" href="deployment.html">查看部署方案</a></div>
+      <div class="pill-row"><span class="pill">vLLM / SGLang adapters</span><span class="pill">独立 LMCache server</span><span class="pill">L1 + L2 tiering</span><span class="pill">PD KV delivery</span><span class="pill">Kubernetes Operator</span></div>
+    </section>
+
+    <section class="section shell">
+      <div class="section-heading"><div><div class="eyebrow">One mental model</div><h2>四个平面，一条主请求链</h2></div><p>不要把 LMCache 理解为一个远程字典。它同时处理 key、KV layout、内存锁、异步 I/O、引擎块表、后台逐出和运维控制。</p></div>
+      <div class="architecture" aria-label="LMCache 架构图">
+        <div class="arch-stack"><div class="arch-node blue">vLLM / SGLang<small>Scheduler、Worker、Paged KV</small></div><div class="arch-node">Engine adapter<small>KV Connector / layout adapter</small></div></div>
+        <div class="arrow"></div>
+        <div class="arch-stack"><div class="arch-node cyan">LMCache MP Server<small>lookup · transfer · management</small></div><div class="arch-node">StorageManager<small>object key · lock · policy</small></div></div>
+        <div class="arrow"></div>
+        <div class="arch-stack"><div class="arch-node violet">L1<small>节点内内存、DAX、GDS</small></div><div class="arch-node violet">L2 adapters<small>盘、Redis、S3、NIXL、P2P…</small></div></div>
+      </div>
+      <div class="arch-bottom"><div class="arch-node">观测平面：Event Bus · Prometheus · OpenTelemetry · Trace</div><div class="arch-node">控制平面：HTTP API · MP Coordinator · Kubernetes Operator</div></div>
+    </section>
+
+    <section class="section shell">
+      <div class="grid grid-4">
+        <article class="card"><div class="number">01 · ENGINE</div><h3>引擎适配层</h3><p>将 vLLM/SGLang 的 token、KV block、CUDA IPC 和并行拓扑翻译为 LMCache 协议。</p></article>
+        <article class="card"><div class="number">02 · DATA</div><h3>缓存数据面</h3><p>独立 MP server 执行 lookup、prefetch、retrieve、store 和 session/worker 生命周期管理。</p></article>
+        <article class="card"><div class="number">03 · STORAGE</div><h3>分层存储面</h3><p>以 L1 为近端快速层，以可插拔 L2 提供容量和跨实例复用；控制器异步搬运和逐出。</p></article>
+        <article class="card"><div class="number">04 · OPS</div><h3>生产控制面</h3><p>指标、追踪、配额、协调器和 Operator 使缓存从实验能力变成可部署服务。</p></article>
+      </div>
+    </section>
+
+    <section class="section shell">
+      <div class="section-heading"><div><div class="eyebrow">What it optimizes</div><h2>LMCache 的收益来自哪里</h2></div><p>它不会让任何 KV 数据凭空消失；它通过避免重算、减少小传输、重叠 I/O 与计算、复用缓存来改善端到端表现。</p></div>
+      <div class="grid grid-3">
+        <article class="card"><span class="tag">PREFIX REUSE</span><h3>减少重复 prefill</h3><p>对 token ID 完全一致且连续的前缀，加载已有 KV，只计算未命中的 suffix。匹配以完整 chunk 为粒度，非语义相似匹配。</p></article>
+        <article class="card"><span class="tag violet">TIERING</span><h3>扩大可复用容量</h3><p>热 KV 留在 L1，冷 KV 可下沉 L2。请求抵达时先查 L1，再异步从 L2 回填，命中后保留正确的读锁。</p></article>
+        <article class="card"><span class="tag amber">PD DELIVERY</span><h3>优化 Prefill→Decode 交付</h3><p>按 chunk 搬运和流式重叠降低逐 page 传输的固定开销；已缓存前缀还可避免再次 prefill 或全量交付。</p></article>
+      </div>
+    </section>
+
+    <section class="section shell">
+      <div class="section-heading"><div><div class="eyebrow">Read by goal</div><h2>从哪个页面开始</h2></div></div>
+      <div class="grid grid-3">
+        <a class="card" href="repository.html"><span class="tag">CODE MAP</span><h3>仓库结构</h3><p>目录树、主模块职责、旧路径与 MP 主路径的边界，以及推荐阅读顺序。</p></a>
+        <a class="card" href="flow.html"><span class="tag violet">RUNTIME</span><h3>请求与 PD 数据流</h3><p>token hash、最长连续前缀、L0/L1/L2、异步 load/store、PD 的并行边界。</p></a>
+        <a class="card" href="deployment.html"><span class="tag amber">PRODUCTION</span><h3>生产部署</h3><p>单节点起步、节点本地 DaemonSet、远端 L2、PD，以及版本/故障验收清单。</p></a>
+      </div>
+    </section>
+
+    <section class="section shell">
+      <div class="callout cyan"><strong>阅读口径：</strong>本项目以 LMCache MP 架构为生产基线。论文中的 controller/worker 是设计抽象；代码中的 MP server、StorageManager、controllers 和 adapters 才是当前可追踪的工程实现。所有跨版本、跨模型或远端 L2 的收益，都需要在目标环境中压测验证。</div>
+    </section>
+  </main>
+  <footer class="footer"><div class="shell"><span>LMC · LMCache Repository Guide</span><span>基于官方仓库、文档与 release 信息整理 · <span data-year></span></span></div></footer>
+  <script src="assets/app.js"></script>
+</body>
+</html>
+
+
